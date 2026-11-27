@@ -117,7 +117,9 @@ impl Client {
             let result = req.send().await;
             let output = result.map_err(|e| AppError::new("failed to scan items", e))?;
 
-            items.extend(output.items.unwrap_or_default().into_iter().map(to_item));
+            for item in output.items.unwrap_or_default() {
+                items.push(to_item(table_name, item)?);
+            }
 
             if output.last_evaluated_key.is_none() {
                 break;
@@ -312,43 +314,84 @@ fn to_key_schema_type(elements: Vec<KeySchemaElement>) -> KeySchemaType {
     }
 }
 
-fn to_item(attributes: HashMap<String, AwsAttributeValue>) -> Item {
-    let attributes = attributes.into_iter().map(|(k, v)| (k, v.into())).collect();
-    Item { attributes }
+fn to_item(table_name: &str, attributes: HashMap<String, AwsAttributeValue>) -> AppResult<Item> {
+    let attributes = attributes
+        .into_iter()
+        .map(|(key, value)| {
+            let attribute = Attribute::try_from(value).map_err(|mut error| {
+                error.msg = format!(
+                    "failed to load item from table {table_name:?}, attribute {key:?}: {}",
+                    error.msg
+                );
+                error
+            })?;
+            Ok((key, attribute))
+        })
+        .collect::<AppResult<_>>()?;
+    Ok(Item { attributes })
 }
 
-impl From<AwsAttributeValue> for Attribute {
-    fn from(value: AwsAttributeValue) -> Self {
-        match value {
-            AwsAttributeValue::S(s) => Attribute::S(s),
-            AwsAttributeValue::N(n) => Attribute::N(BigDecimal::from_str(&n).unwrap()),
-            AwsAttributeValue::B(b) => Attribute::B(b.into_inner()),
-            AwsAttributeValue::Bool(b) => Attribute::BOOL(b),
-            AwsAttributeValue::Null(_) => Attribute::NULL,
-            AwsAttributeValue::M(m) => {
-                let m = m.into_iter().map(|(k, v)| (k, v.into())).collect();
-                Attribute::M(m)
-            }
-            AwsAttributeValue::L(vs) => {
-                let vs = vs.into_iter().map(Into::into).collect();
-                Attribute::L(vs)
-            }
-            AwsAttributeValue::Ss(ss) => {
-                let ss = BTreeSet::from_iter(ss);
-                Attribute::SS(ss)
-            }
-            AwsAttributeValue::Ns(ns) => {
-                let ns =
-                    BTreeSet::from_iter(ns.into_iter().map(|n| BigDecimal::from_str(&n).unwrap()));
-                Attribute::NS(ns)
-            }
-            AwsAttributeValue::Bs(bs) => {
-                let bs = BTreeSet::from_iter(bs.into_iter().map(|b| b.into_inner()));
-                Attribute::BS(bs)
-            }
-            _ => unreachable!("unexpected attribute value: {:?}", value),
-        }
+impl TryFrom<AwsAttributeValue> for Attribute {
+    type Error = AppError;
+
+    fn try_from(value: AwsAttributeValue) -> AppResult<Self> {
+        to_attribute(value, "$")
     }
+}
+
+fn to_attribute(value: AwsAttributeValue, path: &str) -> AppResult<Attribute> {
+    Ok(match value {
+        AwsAttributeValue::S(s) => Attribute::S(s),
+        AwsAttributeValue::N(n) => Attribute::N(parse_number(&n, path)?),
+        AwsAttributeValue::B(b) => Attribute::B(b.into_inner()),
+        AwsAttributeValue::Bool(b) => Attribute::BOOL(b),
+        AwsAttributeValue::Null(_) => Attribute::NULL,
+        AwsAttributeValue::M(m) => {
+            let m = m
+                .into_iter()
+                .map(|(key, value)| {
+                    let attribute = to_attribute(value, &format!("{path}[{key:?}]"))?;
+                    Ok((key, attribute))
+                })
+                .collect::<AppResult<_>>()?;
+            Attribute::M(m)
+        }
+        AwsAttributeValue::L(vs) => {
+            let vs = vs
+                .into_iter()
+                .enumerate()
+                .map(|(index, value)| to_attribute(value, &format!("{path}[{index}]")))
+                .collect::<AppResult<_>>()?;
+            Attribute::L(vs)
+        }
+        AwsAttributeValue::Ss(ss) => {
+            let ss = BTreeSet::from_iter(ss);
+            Attribute::SS(ss)
+        }
+        AwsAttributeValue::Ns(ns) => {
+            let ns = ns
+                .into_iter()
+                .enumerate()
+                .map(|(index, number)| parse_number(&number, &format!("{path}[{index}]")))
+                .collect::<AppResult<_>>()?;
+            Attribute::NS(ns)
+        }
+        AwsAttributeValue::Bs(bs) => {
+            let bs = BTreeSet::from_iter(bs.into_iter().map(|b| b.into_inner()));
+            Attribute::BS(bs)
+        }
+        _ => {
+            return Err(AppError::msg(format!(
+                "unsupported DynamoDB attribute at {path}"
+            )))
+        }
+    })
+}
+
+fn parse_number(number: &str, path: &str) -> AppResult<BigDecimal> {
+    BigDecimal::from_str(number).map_err(|error| {
+        AppError::new(format!("invalid DynamoDB number at {path}: {error}"), error)
+    })
 }
 
 impl From<AwsProvisionedThroughputDescription> for ProvisionedThroughput {
@@ -441,7 +484,7 @@ mod tests {
         } else {
             AwsAttributeValue::N(input.into())
         };
-        let attribute = Attribute::from(value);
+        let attribute = Attribute::try_from(value).unwrap_or_else(|error| panic!("{}", error.msg));
         let number = match &attribute {
             Attribute::N(number) => number,
             Attribute::NS(numbers) => numbers.first().unwrap(),
@@ -454,7 +497,7 @@ mod tests {
 
     #[test]
     fn test_number_set_compares_values_independently_of_notation() {
-        let attribute = Attribute::from(AwsAttributeValue::Ns(
+        let attribute = Attribute::try_from(AwsAttributeValue::Ns(
             [
                 "1",
                 "1.0",
@@ -466,7 +509,8 @@ mod tests {
             ]
             .map(String::from)
             .to_vec(),
-        ));
+        ))
+        .unwrap_or_else(|error| panic!("{}", error.msg));
         let Attribute::NS(numbers) = attribute else {
             panic!("expected a number set");
         };
@@ -494,11 +538,15 @@ mod tests {
             .iter()
             .rev()
             .map(|value| {
-                to_item(HashMap::from([
-                    ("group".into(), AwsAttributeValue::N("1".into())),
-                    ("pk".into(), AwsAttributeValue::N((*value).into())),
-                    ("label".into(), AwsAttributeValue::S((*value).into())),
-                ]))
+                to_item(
+                    "numbers",
+                    HashMap::from([
+                        ("group".into(), AwsAttributeValue::N("1".into())),
+                        ("pk".into(), AwsAttributeValue::N((*value).into())),
+                        ("label".into(), AwsAttributeValue::S((*value).into())),
+                    ]),
+                )
+                .unwrap_or_else(|error| panic!("{}", error.msg))
             })
             .collect();
         sort_items(&mut items, &schema);
@@ -507,5 +555,47 @@ mod tests {
             .map(|item| item.attributes["label"].to_simple_string())
             .collect();
         assert_eq!(labels, ordered);
+    }
+
+    #[rstest]
+    #[case("")]
+    #[case("not-a-number")]
+    #[case("NaN")]
+    #[case("Infinity")]
+    fn test_invalid_number_returns_an_error(
+        #[case] input: &str,
+        #[values(false, true)] number_set: bool,
+    ) {
+        let value = if number_set {
+            AwsAttributeValue::Ns(vec!["1".into(), input.into()])
+        } else {
+            AwsAttributeValue::N(input.into())
+        };
+        let error = Attribute::try_from(value).err().expect("invalid number");
+        assert!(error.msg.contains("invalid DynamoDB number at $"));
+        if number_set {
+            assert!(error.msg.contains("$[1]"));
+        }
+        assert!(error.cause.is_some());
+    }
+
+    #[test]
+    fn test_nested_number_error_includes_table_attribute_and_path() {
+        let attributes = HashMap::from([(
+            "payload".into(),
+            AwsAttributeValue::M(HashMap::from([(
+                "prices".into(),
+                AwsAttributeValue::L(vec![
+                    AwsAttributeValue::N("1E-130".into()),
+                    AwsAttributeValue::Ns(vec!["2".into(), "invalid".into()]),
+                ]),
+            )])),
+        )]);
+        let error = to_item("numbers", attributes)
+            .err()
+            .expect("invalid number");
+        assert!(error.msg.contains("table \"numbers\""));
+        assert!(error.msg.contains("attribute \"payload\""));
+        assert!(error.msg.contains("$[\"prices\"][1][1]"));
     }
 }
