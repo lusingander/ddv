@@ -1,13 +1,100 @@
 mod support;
 
 use anyhow::Result;
+use aws_sdk_dynamodb::types::AttributeValue;
+use bigdecimal::BigDecimal;
 use rstest::rstest;
-use termlens::Key;
+use termlens::{Key, Screen};
 
 use support::{
     at_item, at_table, filter_input, footer_contains, item_rows, selected_item, selected_table,
     table_list_ready, table_names, Database, TestApp,
 };
+
+#[rstest]
+#[case::large_integer(&["12345678901234567890123456789012345678"], false)]
+#[case::precise_fraction(&["0.12345678901234567890123456789012345678"], false)]
+#[case::smallest_number(&["1E-130"], false)]
+#[case::largest_number(&["9.9999999999999999999999999999999999999E+125"], false)]
+#[case::number_set(&["-1E-130", "1E-130", "12345678901234567890123456789012345678", "12345678901234567890123456789012345679"], true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserves_numeric_precision_in_json_previews(
+    #[case] values: &[&str],
+    #[case] number_set: bool,
+) -> Result<()> {
+    let database = Database::new(&["ddv-numbers"]).await?;
+    let value = if number_set {
+        AttributeValue::Ns(values.iter().map(|value| (*value).into()).collect())
+    } else {
+        AttributeValue::N(values[0].into())
+    };
+    database
+        .put_item_with_value("ddv-numbers", "number", value)
+        .await?;
+    let mut app = TestApp::spawn(&database.endpoint)?;
+    // DynamoDB Local may return large numbers in expanded decimal notation.
+    app.terminal.resize(180, 30)?;
+    app.terminal
+        .wait_until(|screen| table_list_ready(screen, "ddv-numbers"))?;
+    app.terminal.send(Key::Enter)?;
+    app.terminal
+        .wait_until(|screen| at_table(screen, "ddv-numbers") && selected_item(screen, "number"))?;
+    app.terminal.send(Key::Enter)?;
+    app.terminal
+        .wait_until(|screen| at_item(screen, "ddv-numbers", "number"))?;
+
+    for raw in [false, true] {
+        app.terminal.send(Key::Char('v'))?;
+        let screen = app.terminal.snapshot_after(|screen| {
+            item_json(screen).is_some_and(|json| {
+                if raw {
+                    json["pk"]["S"] == "number"
+                } else {
+                    json["pk"] == "number"
+                }
+            })
+        })?;
+        let json = item_json(&screen).expect("complete item JSON");
+        let value = if raw {
+            &json["value"][if number_set { "NS" } else { "N" }]
+        } else {
+            &json["value"]
+        };
+        let numbers = if number_set {
+            value
+                .as_array()
+                .expect("number set")
+                .iter()
+                .collect::<Vec<_>>()
+        } else {
+            vec![value]
+        };
+        assert_eq!(numbers.len(), values.len(), "{screen}");
+        for (number, expected) in numbers.into_iter().zip(values) {
+            let text = if raw {
+                number.as_str().expect("Raw JSON number string").to_owned()
+            } else {
+                assert!(number.is_number(), "{screen}");
+                number.to_string()
+            };
+            assert_eq!(
+                text.parse::<BigDecimal>()?,
+                expected.parse::<BigDecimal>()?,
+                "{screen}"
+            );
+        }
+    }
+
+    app.quit()
+}
+
+fn item_json(screen: &Screen) -> Option<serde_json::Value> {
+    let text = (1..screen.rows().saturating_sub(2))
+        .map(|row| screen.row_text(row).trim_matches(['│', ' ']).to_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    serde_json::from_str(&text).ok()
+}
 
 // Keep runtime workers available while termlens waits synchronously for the PTY.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
