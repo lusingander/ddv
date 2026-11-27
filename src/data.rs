@@ -3,7 +3,7 @@ use std::{
     slice,
 };
 
-use bigdecimal::{BigDecimal, ToPrimitive};
+use bigdecimal::BigDecimal;
 use chrono::{DateTime, Local};
 use serde::{
     ser::{SerializeMap, SerializeSeq},
@@ -398,11 +398,7 @@ impl Serialize for Attribute {
     {
         match self {
             Attribute::S(value) => serializer.serialize_str(value),
-            Attribute::N(value) => match decimal_type(value) {
-                DecimalType::Integer(i) => serializer.serialize_i64(i),
-                DecimalType::Float(f) => serializer.serialize_f64(f),
-                DecimalType::String(s) => serializer.serialize_str(&s),
-            },
+            Attribute::N(value) => PlainJsonNumber(value).serialize(serializer),
             Attribute::B(value) => serializer.serialize_str(&to_base64_str(value)),
             Attribute::BOOL(value) => serializer.serialize_bool(*value),
             Attribute::NULL => serializer.serialize_none(),
@@ -412,11 +408,7 @@ impl Serialize for Attribute {
             Attribute::NS(set) => {
                 let mut seq = serializer.serialize_seq(Some(set.len()))?;
                 for value in set {
-                    match decimal_type(value) {
-                        DecimalType::Integer(i) => seq.serialize_element(&i)?,
-                        DecimalType::Float(f) => seq.serialize_element(&f)?,
-                        DecimalType::String(s) => seq.serialize_element(&s)?,
-                    }
+                    seq.serialize_element(&PlainJsonNumber(value))?;
                 }
                 seq.end()
             }
@@ -431,6 +423,11 @@ impl Serialize for Attribute {
     }
 }
 
+#[derive(Serialize)]
+struct PlainJsonNumber<'a>(
+    #[serde(serialize_with = "bigdecimal::serde::json_num::serialize")] &'a BigDecimal,
+);
+
 pub struct RawAttributeJsonWrapper<'a>(&'a Attribute);
 
 impl RawAttributeJsonWrapper<'_> {
@@ -444,33 +441,33 @@ impl Serialize for RawAttributeJsonWrapper<'_> {
     where
         S: Serializer,
     {
+        let mut map = serializer.serialize_map(Some(1))?;
         match self.0 {
+            attr @ Attribute::N(number) => {
+                map.serialize_entry(attr.as_type_str(), number)?;
+            }
+            attr @ Attribute::NS(numbers) => {
+                map.serialize_entry(attr.as_type_str(), numbers)?;
+            }
             attr @ Attribute::NULL => {
-                let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry(attr.as_type_str(), &Attribute::BOOL(true))?;
-                map.end()
             }
             attr @ Attribute::L(vec) => {
                 let attrs = vec.iter().map(RawAttributeJsonWrapper).collect::<Vec<_>>();
-                let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry(attr.as_type_str(), &attrs)?;
-                map.end()
             }
-            attr @ Attribute::M(map) => {
-                let attrs = map
+            attr @ Attribute::M(values) => {
+                let attrs = values
                     .iter()
                     .map(|(k, v)| (k.clone(), RawAttributeJsonWrapper(v)))
                     .collect::<BTreeMap<_, _>>();
-                let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry(attr.as_type_str(), &attrs)?;
-                map.end()
             }
             attr => {
-                let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry(attr.as_type_str(), attr)?;
-                map.end()
             }
         }
+        map.end()
     }
 }
 
@@ -528,24 +525,6 @@ fn sort_keys(keys: &mut [String], schema: &KeySchemaType) {
             });
         }
     }
-}
-
-enum DecimalType {
-    Integer(i64),
-    Float(f64),
-    String(String),
-}
-
-fn decimal_type(value: &BigDecimal) -> DecimalType {
-    if value.is_integer() {
-        if let Some(i) = value.to_i64() {
-            return DecimalType::Integer(i);
-        }
-    }
-    if let Some(f) = value.to_f64() {
-        return DecimalType::Float(f);
-    }
-    DecimalType::String(value.to_string())
 }
 
 pub struct TableInsight {
@@ -608,7 +587,76 @@ pub struct AttributeDistribution {
 mod tests {
     use std::str::FromStr;
 
+    use rstest::rstest;
+
     use super::*;
+
+    #[rstest]
+    #[case("12345678901234567890123456789012345678")]
+    #[case("-12345678901234567890123456789012345678")]
+    #[case("9223372036854775809")]
+    #[case("0.12345678901234567890123456789012345678")]
+    #[case("0.00000000000000000000000000001")]
+    #[case("1E-130")]
+    #[case("-1E-130")]
+    #[case("9.9999999999999999999999999999999999999E+125")]
+    #[case("-9.9999999999999999999999999999999999999E+125")]
+    fn test_nested_numeric_json_preserves_precision_and_type(
+        #[case] input: &str,
+        #[values(false, true)] number_set: bool,
+    ) {
+        let expected = BigDecimal::from_str(input).unwrap();
+        let attribute = if number_set {
+            Attribute::NS(BTreeSet::from([expected.clone()]))
+        } else {
+            Attribute::N(expected.clone())
+        };
+        let item = Item {
+            attributes: HashMap::from([
+                ("id".into(), Attribute::S("item".into())),
+                (
+                    "payload".into(),
+                    Attribute::M(BTreeMap::from([(
+                        "values".into(),
+                        Attribute::L(vec![attribute]),
+                    )])),
+                ),
+            ]),
+        };
+        let schema = KeySchemaType::Hash("id".into());
+        let attribute_type = if number_set { "NS" } else { "N" };
+        for (raw, json) in [
+            (
+                false,
+                serde_json::to_string(&PlainJsonItem::new(&item, &schema)).unwrap(),
+            ),
+            (
+                true,
+                serde_json::to_string_pretty(&RawJsonItem::new(&item, &schema)).unwrap(),
+            ),
+        ] {
+            let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let value = if raw {
+                &json["payload"]["M"]["values"]["L"][0][attribute_type]
+            } else {
+                &json["payload"]["values"][0]
+            };
+            let number = if number_set { &value[0] } else { value };
+            let text = if raw {
+                number
+                    .as_str()
+                    .expect("Raw JSON numbers must be strings")
+                    .to_owned()
+            } else {
+                assert!(
+                    number.is_number(),
+                    "Plain JSON numbers must be numeric: {number}"
+                );
+                number.to_string()
+            };
+            assert_eq!(BigDecimal::from_str(&text).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn test_raw_json_item_serialize() {
@@ -622,7 +670,7 @@ mod tests {
             json,
             r#"{
   "b": {
-    "N": 123
+    "N": "123"
   },
   "a": {
     "S": "aaa"
@@ -656,9 +704,9 @@ mod tests {
       },
       "e2": {
         "NS": [
-          -2.34,
-          0.2,
-          3
+          "-2.34",
+          "0.2",
+          "3"
         ]
       }
     }

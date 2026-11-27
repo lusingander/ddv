@@ -571,7 +571,7 @@ mod tests {
         } else {
             AwsAttributeValue::N(input.into())
         };
-        let error = Attribute::try_from(value).err().expect("invalid number");
+        let error = Attribute::try_from(value).expect_err("invalid number");
         assert!(error.msg.contains("invalid DynamoDB number at $"));
         if number_set {
             assert!(error.msg.contains("$[1]"));
@@ -591,9 +591,7 @@ mod tests {
                 ]),
             )])),
         )]);
-        let error = to_item("numbers", attributes)
-            .err()
-            .expect("invalid number");
+        let error = to_item("numbers", attributes).expect_err("invalid number");
         assert!(error.msg.contains("table \"numbers\""));
         assert!(error.msg.contains("attribute \"payload\""));
         assert!(error.msg.contains("$[\"prices\"][1][1]"));
