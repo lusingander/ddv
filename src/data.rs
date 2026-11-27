@@ -3,8 +3,8 @@ use std::{
     slice,
 };
 
+use bigdecimal::{BigDecimal, ToPrimitive};
 use chrono::{DateTime, Local};
-use rust_decimal::{prelude::ToPrimitive, Decimal};
 use serde::{
     ser::{SerializeMap, SerializeSeq},
     Serialize, Serializer,
@@ -225,14 +225,14 @@ pub struct Item {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attribute {
     S(String),
-    N(Decimal),
+    N(BigDecimal),
     B(Vec<u8>),
     BOOL(bool),
     NULL,
     L(Vec<Attribute>),
     M(BTreeMap<String, Attribute>),
     SS(BTreeSet<String>),
-    NS(BTreeSet<Decimal>),
+    NS(BTreeSet<BigDecimal>),
     BS(BTreeSet<Vec<u8>>),
 }
 
@@ -536,7 +536,7 @@ enum DecimalType {
     String(String),
 }
 
-fn decimal_type(value: &Decimal) -> DecimalType {
+fn decimal_type(value: &BigDecimal) -> DecimalType {
     if value.is_integer() {
         if let Some(i) = value.to_i64() {
             return DecimalType::Integer(i);
@@ -606,7 +606,7 @@ pub struct AttributeDistribution {
 
 #[cfg(test)]
 mod tests {
-    use rust_decimal::prelude::FromPrimitive;
+    use std::str::FromStr;
 
     use super::*;
 
@@ -727,9 +727,9 @@ mod tests {
                             (
                                 "e2".into(),
                                 Attribute::NS(set(vec![
-                                    Decimal::from(3),
-                                    Decimal::from_f64(0.2).unwrap(),
-                                    Decimal::from_f64(-2.34).unwrap(),
+                                    BigDecimal::from(3),
+                                    BigDecimal::from_str("0.2").unwrap(),
+                                    BigDecimal::from_str("-2.34").unwrap(),
                                 ])),
                             ),
                         ]
@@ -738,7 +738,7 @@ mod tests {
                     ),
                 ),
                 ("c".into(), Attribute::SS(set(vec!["c1", "c2"]))),
-                ("b".into(), Attribute::N(Decimal::from(123))),
+                ("b".into(), Attribute::N(BigDecimal::from(123))),
             ]
             .into_iter()
             .collect(),

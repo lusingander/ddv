@@ -24,6 +24,7 @@ aws-sdk-dynamodb = { version = "1.140.0", default-features = false, features = [
 ] }
 aws-smithy-types = "1.9.4"
 base64 = "0.23.1"
+bigdecimal = { version = "0.4.11", default-features = false, features = ["std"] }
 chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.9", features = ["derive"] }
 console = "0.16.6"
@@ -35,7 +36,6 @@ ratatui = { version = "0.30.2", default-features = false, features = [
     "crossterm",
     "layout-cache",
 ] }
-rust_decimal = { version = "1.43.0", default-features = false, features = ["std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_with = "3.25.0"
