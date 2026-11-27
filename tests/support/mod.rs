@@ -122,11 +122,21 @@ impl Database {
     }
 
     pub async fn put_item(&self, table: &str, key: &str, value: &str) -> Result<()> {
+        self.put_item_with_value(table, key, AttributeValue::S(value.into()))
+            .await
+    }
+
+    pub async fn put_item_with_value(
+        &self,
+        table: &str,
+        key: &str,
+        value: AttributeValue,
+    ) -> Result<()> {
         self.client
             .put_item()
             .table_name(table)
             .item("pk", AttributeValue::S(key.into()))
-            .item("value", AttributeValue::S(value.into()))
+            .item("value", value)
             .send()
             .await
             .with_context(|| format!("Failed to create fixture item '{key}' in table '{table}'"))?;

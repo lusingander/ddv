@@ -283,3 +283,60 @@ fn get_raw_json_lines(
     let json_str = serde_json::to_string_pretty(&json_item).unwrap();
     to_highlighted_lines(&json_str, theme)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeSet, HashMap};
+
+    use bigdecimal::BigDecimal;
+    use rstest::rstest;
+
+    use super::*;
+    use crate::data::Attribute;
+
+    #[rstest]
+    #[case("12345678901234567890123456789012345678")]
+    #[case("0.12345678901234567890123456789012345678")]
+    #[case("1E-130")]
+    #[case("99999999999999999999999999999999999999".to_owned() + &"0".repeat(88))]
+    fn test_json_clipboard_text_preserves_numeric_values(
+        #[case] input: impl AsRef<str>,
+        #[values(false, true)] raw: bool,
+    ) {
+        let expected: BigDecimal = input.as_ref().parse().unwrap();
+        let item = Item {
+            attributes: HashMap::from([
+                ("pk".into(), Attribute::S("item".into())),
+                ("number".into(), Attribute::N(expected.clone())),
+                (
+                    "numbers".into(),
+                    Attribute::NS(BTreeSet::from([expected.clone()])),
+                ),
+            ]),
+        };
+        let schema = KeySchemaType::Hash("pk".into());
+        let theme = ColorTheme::default();
+        let lines = if raw {
+            get_raw_json_lines(&item, &schema, &theme)
+        } else {
+            get_plain_json_lines(&item, &schema, &theme)
+        };
+        let state = ScrollLinesState::new(lines, ScrollLinesOptions::default());
+        let text = raw_string_from_scroll_lines_state(&state);
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let numbers = if raw {
+            [&json["number"]["N"], &json["numbers"]["NS"][0]]
+        } else {
+            [&json["number"], &json["numbers"][0]]
+        };
+        for number in numbers {
+            let text = if raw {
+                number.as_str().expect("Raw JSON number string").to_owned()
+            } else {
+                assert!(number.is_number());
+                number.to_string()
+            };
+            assert_eq!(text.parse::<BigDecimal>().unwrap(), expected);
+        }
+    }
+}
