@@ -15,8 +15,8 @@ use aws_sdk_dynamodb::types::{
     TableStatus as AwsTableStatus,
 };
 use aws_smithy_types::DateTime as AwsDateTime;
+use bigdecimal::BigDecimal;
 use chrono::{DateTime, Local, TimeZone as _};
-use rust_decimal::Decimal;
 
 use crate::{
     data::{
@@ -321,7 +321,7 @@ impl From<AwsAttributeValue> for Attribute {
     fn from(value: AwsAttributeValue) -> Self {
         match value {
             AwsAttributeValue::S(s) => Attribute::S(s),
-            AwsAttributeValue::N(n) => Attribute::N(Decimal::from_str(&n).unwrap()),
+            AwsAttributeValue::N(n) => Attribute::N(BigDecimal::from_str(&n).unwrap()),
             AwsAttributeValue::B(b) => Attribute::B(b.into_inner()),
             AwsAttributeValue::Bool(b) => Attribute::BOOL(b),
             AwsAttributeValue::Null(_) => Attribute::NULL,
@@ -339,7 +339,7 @@ impl From<AwsAttributeValue> for Attribute {
             }
             AwsAttributeValue::Ns(ns) => {
                 let ns =
-                    BTreeSet::from_iter(ns.into_iter().map(|n| Decimal::from_str(&n).unwrap()));
+                    BTreeSet::from_iter(ns.into_iter().map(|n| BigDecimal::from_str(&n).unwrap()));
                 Attribute::NS(ns)
             }
             AwsAttributeValue::Bs(bs) => {
@@ -399,4 +399,113 @@ where
     U: From<T>,
 {
     ts.into_iter().map(Into::into).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case("0", "0", 0)]
+    #[case(
+        "12345678901234567890123456789012345678",
+        "12345678901234567890123456789012345678",
+        0
+    )]
+    #[case(
+        "-12345678901234567890123456789012345678",
+        "-12345678901234567890123456789012345678",
+        0
+    )]
+    #[case(
+        "0.12345678901234567890123456789012345678",
+        "12345678901234567890123456789012345678",
+        38
+    )]
+    #[case("0.00000000000000000000000000001", "1", 29)]
+    #[case("1E-130", "1", 130)]
+    #[case("-1E-130", "-1", 130)]
+    #[case("9.9999999999999999999999999999999999999E+125", "99999999999999999999999999999999999999", -88)]
+    #[case("-9.9999999999999999999999999999999999999E+125", "-99999999999999999999999999999999999999", -88)]
+    #[case("1.23E+3", "123", -1)]
+    fn test_number_conversion_preserves_digits_and_scale(
+        #[case] input: &str,
+        #[case] coefficient: &str,
+        #[case] scale: i64,
+        #[values(false, true)] number_set: bool,
+    ) {
+        let value = if number_set {
+            AwsAttributeValue::Ns(vec![input.into()])
+        } else {
+            AwsAttributeValue::N(input.into())
+        };
+        let attribute = Attribute::from(value);
+        let number = match &attribute {
+            Attribute::N(number) => number,
+            Attribute::NS(numbers) => numbers.first().unwrap(),
+            _ => panic!("expected a number or number set"),
+        };
+        let (actual_coefficient, actual_scale) = number.as_bigint_and_exponent();
+        assert_eq!(actual_coefficient.to_string(), coefficient);
+        assert_eq!(actual_scale, scale);
+    }
+
+    #[test]
+    fn test_number_set_compares_values_independently_of_notation() {
+        let attribute = Attribute::from(AwsAttributeValue::Ns(
+            [
+                "1",
+                "1.0",
+                "1E0",
+                "-0",
+                "0",
+                "12345678901234567890123456789012345678",
+                "12345678901234567890123456789012345679",
+            ]
+            .map(String::from)
+            .to_vec(),
+        ));
+        let Attribute::NS(numbers) = attribute else {
+            panic!("expected a number set");
+        };
+        assert_eq!(numbers.len(), 4);
+    }
+
+    #[rstest]
+    #[case(KeySchemaType::Hash("pk".into()))]
+    #[case(KeySchemaType::HashRange("group".into(), "pk".into()))]
+    fn test_sort_items_uses_exact_numeric_order(#[case] schema: KeySchemaType) {
+        let ordered = [
+            "-9.9999999999999999999999999999999999999E+125",
+            "-10",
+            "-2",
+            "-1E-130",
+            "0",
+            "1E-130",
+            "2",
+            "10",
+            "12345678901234567890123456789012345678",
+            "12345678901234567890123456789012345679",
+            "9.9999999999999999999999999999999999999E+125",
+        ];
+        let mut items: Vec<_> = ordered
+            .iter()
+            .rev()
+            .map(|value| {
+                to_item(HashMap::from([
+                    ("group".into(), AwsAttributeValue::N("1".into())),
+                    ("pk".into(), AwsAttributeValue::N((*value).into())),
+                    ("label".into(), AwsAttributeValue::S((*value).into())),
+                ]))
+            })
+            .collect();
+        sort_items(&mut items, &schema);
+        let labels: Vec<_> = items
+            .iter()
+            .map(|item| item.attributes["label"].to_simple_string())
+            .collect();
+        assert_eq!(labels, ordered);
+    }
 }
