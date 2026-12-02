@@ -8,7 +8,7 @@ use termlens::{Key, Screen};
 
 use support::{
     at_item, at_table, filter_input, footer_contains, item_rows, selected_item, selected_table,
-    table_list_ready, table_names, Database, TestApp,
+    table_list_ready, table_names, Database, MockDatabase, TestApp,
 };
 
 #[rstest]
@@ -94,6 +94,59 @@ fn item_json(screen: &Screen) -> Option<serde_json::Value> {
         .collect::<Vec<_>>()
         .join("\n");
     serde_json::from_str(&text).ok()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reports_invalid_numeric_responses_and_can_open_a_table_afterwards() -> Result<()> {
+    let mut database = MockDatabase::new(vec![
+        ("ListTables", r#"{"TableNames":["ddv-numbers"]}"#),
+        (
+            "DescribeTable",
+            r#"{"Table":{
+                "AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],
+                "TableName":"ddv-numbers",
+                "KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],
+                "TableStatus":"ACTIVE",
+                "CreationDateTime":1700000000,
+                "TableSizeBytes":0,
+                "ItemCount":1,
+                "TableArn":"arn:aws:dynamodb:us-east-1:000000000000:table/ddv-numbers"
+            }}"#,
+        ),
+        (
+            "Scan",
+            r#"{"Items":[{
+                "pk":{"S":"invalid"},
+                "payload":{"M":{"prices":{"L":[{"N":"not-a-number"}]}}}
+            }]}"#,
+        ),
+        (
+            "Scan",
+            r#"{"Items":[{"pk":{"S":"number"},"value":{"N":"1E-130"}}]}"#,
+        ),
+    ])
+    .await?;
+    let mut app = TestApp::spawn(&database.endpoint)?;
+    app.terminal.resize(180, 30)?;
+    app.terminal
+        .wait_until(|screen| table_list_ready(screen, "ddv-numbers"))?;
+    app.terminal.send(Key::Enter)?;
+    let error = app.terminal.snapshot_after(|screen| {
+        footer_contains(screen, "invalid DynamoDB number") && !screen.contains("Loading...")
+    })?;
+    assert!(error.contains("table \"ddv-numbers\""), "{error}");
+    assert!(error.contains("attribute \"payload\""), "{error}");
+    assert!(error.contains("$[\"prices\"][0]"), "{error}");
+
+    app.terminal.send(Key::Esc)?;
+    app.terminal.wait_until(|screen| {
+        table_list_ready(screen, "ddv-numbers") && !footer_contains(screen, "ERROR:")
+    })?;
+    app.terminal.send(Key::Enter)?;
+    app.terminal
+        .wait_until(|screen| at_table(screen, "ddv-numbers") && selected_item(screen, "number"))?;
+    database.assert_finished().await?;
+    app.quit()
 }
 
 // Keep runtime workers available while termlens waits synchronously for the PTY.
