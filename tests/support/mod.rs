@@ -1,3 +1,7 @@
+mod mock;
+
+pub use mock::MockDatabase;
+
 use std::{fs, time::Duration};
 
 use anyhow::{ensure, Context, Result};
